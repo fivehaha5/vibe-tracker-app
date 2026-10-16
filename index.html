@@ -193,14 +193,17 @@
           <div class="bg-white/15 rounded-2xl p-3 text-center">
             <p class="text-[10px] opacity-70 mb-0.5">月收入</p>
             <p id="totalIncome" class="text-base font-bold">$0</p>
+            <p id="totalIncomeFx" class="text-[10px] opacity-80 mt-0.5 leading-snug hidden"></p>
           </div>
           <div class="bg-white/15 rounded-2xl p-3 text-center">
             <p class="text-[10px] opacity-70 mb-0.5">月支出</p>
             <p id="totalExpense" class="text-base font-bold">$0</p>
+            <p id="totalExpenseFx" class="text-[10px] opacity-80 mt-0.5 leading-snug hidden"></p>
           </div>
           <div class="bg-white/15 rounded-2xl p-3 text-center">
             <p class="text-[10px] opacity-70 mb-0.5">月結餘</p>
             <p id="totalSurplus" class="text-base font-bold">$0</p>
+            <p id="totalSurplusFx" class="text-[10px] opacity-80 mt-0.5 leading-snug hidden"></p>
           </div>
         </div>
       </div>
@@ -1162,7 +1165,7 @@
     'use strict';
 
     const DB_PATH = 'vibe_tracker_db.json';
-    const APP_VERSION = '1.6.0';
+    const APP_VERSION = '1.6.1';
     const DEFAULT_APP_ICON = 'green-moon';
     const ICON_THEMES = {
       'blue-v': '#007AFF',
@@ -3164,16 +3167,54 @@
       }
 
       const records = getMonthRecords();
-      let income = 0, expense = 0;
+      const monthByCurrency = {};
       records.forEach(r => {
-        if (getRecordCurrency(r) !== DEFAULT_CURRENCY) return;
-        if (r.type === 'income') income += r.amount;
-        else expense += r.amount;
+        const code = getRecordCurrency(r);
+        if (!monthByCurrency[code]) monthByCurrency[code] = { income: 0, expense: 0 };
+        if (r.type === 'income') monthByCurrency[code].income += r.amount || 0;
+        else monthByCurrency[code].expense += r.amount || 0;
       });
-      document.getElementById('totalIncome').textContent = formatMoney(income, DEFAULT_CURRENCY);
-      document.getElementById('totalExpense').textContent = formatMoney(expense, DEFAULT_CURRENCY);
-      const surplus = income - expense;
+
+      const twd = monthByCurrency[DEFAULT_CURRENCY] || { income: 0, expense: 0 };
+      document.getElementById('totalIncome').textContent = formatMoney(twd.income, DEFAULT_CURRENCY);
+      document.getElementById('totalExpense').textContent = formatMoney(twd.expense, DEFAULT_CURRENCY);
+      const surplus = twd.income - twd.expense;
       document.getElementById('totalSurplus').textContent = (surplus >= 0 ? '' : '-') + formatMoney(Math.abs(surplus), DEFAULT_CURRENCY);
+
+      const fxCodes = Object.keys(monthByCurrency)
+        .filter(c => c !== DEFAULT_CURRENCY)
+        .filter(c => {
+          const row = monthByCurrency[c];
+          return Math.abs(row.income) > 0.0001 || Math.abs(row.expense) > 0.0001;
+        })
+        .sort((a, b) => {
+          if (a === 'USDT') return -1;
+          if (b === 'USDT') return 1;
+          return a.localeCompare(b);
+        });
+
+      const setFxLine = (elId, picker) => {
+        const el = document.getElementById(elId);
+        if (!el) return;
+        const parts = fxCodes.map(c => {
+          const v = picker(monthByCurrency[c], c);
+          return v == null ? null : formatMoney(v, c);
+        }).filter(Boolean);
+        el.textContent = parts.join(' · ');
+        el.classList.toggle('hidden', !parts.length);
+      };
+      setFxLine('totalIncomeFx', row => Math.abs(row.income) > 0.0001 ? row.income : null);
+      setFxLine('totalExpenseFx', row => Math.abs(row.expense) > 0.0001 ? row.expense : null);
+      const surplusFxEl = document.getElementById('totalSurplusFx');
+      if (surplusFxEl) {
+        const parts = fxCodes.map(c => {
+          const s = monthByCurrency[c].income - monthByCurrency[c].expense;
+          if (Math.abs(s) <= 0.0001) return null;
+          return (s >= 0 ? '' : '-') + formatMoney(Math.abs(s), c);
+        }).filter(Boolean);
+        surplusFxEl.textContent = parts.join(' · ');
+        surplusFxEl.classList.toggle('hidden', !parts.length);
+      }
 
       renderFinanceRecordList();
     }

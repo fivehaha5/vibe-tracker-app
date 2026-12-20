@@ -1165,7 +1165,8 @@
     'use strict';
 
     const DB_PATH = 'vibe_tracker_db.json';
-    const APP_VERSION = '1.6.1';
+    const INBOX_DIR = 'inbox';
+    const APP_VERSION = '1.6.2';
     const DEFAULT_APP_ICON = 'green-moon';
     const ICON_THEMES = {
       'blue-v': '#007AFF',
@@ -1335,6 +1336,7 @@
         finance: {
           wallets: [],
           records: [],
+          deletedRecordIds: [],
           subscriptions: [],
           subNotifyEnabled: true
         },
@@ -1539,6 +1541,14 @@
       { code: 'USDC', fraction: 2 }
     ];
     const DEFAULT_CURRENCY = 'TWD';
+    const FX_CACHE_KEY = 'vibe_usdt_twd_rate';
+    const FX_CACHE_MS = 4 * 60 * 60 * 1000;
+    const INBOX_CHECK_MIN_MS = 30 * 1000;
+    let usdtTwdRate = null;
+    let usdtTwdRateAt = 0;
+    let usdtTwdFetchPromise = null;
+    let inboxImportInFlight = false;
+    let lastInboxCheckAt = 0;
 
     function normalizeCurrency(code) {
       const c = String(code || DEFAULT_CURRENCY).toUpperCase();
@@ -1579,10 +1589,117 @@
       }
     }
 
+    function loadCachedUsdtTwdRate() {
+      if (usdtTwdRate && usdtTwdRate > 0) return usdtTwdRate;
+      try {
+        const cached = JSON.parse(localStorage.getItem(FX_CACHE_KEY) || 'null');
+        const rate = Number(cached?.rate);
+        if (rate > 0 && Number.isFinite(rate)) {
+          usdtTwdRate = rate;
+          usdtTwdRateAt = Number(cached.fetchedAt) || 0;
+          return usdtTwdRate;
+        }
+      } catch { /* ignore */ }
+      return null;
+    }
+
+    function formatUsdtTwdApprox(usdtAmount) {
+      const rate = loadCachedUsdtTwdRate();
+      const amount = Number(usdtAmount);
+      if (!(rate > 0) || !Number.isFinite(amount)) return '';
+      const twd = amount * rate;
+      if (!Number.isFinite(twd)) return '';
+      const rounded = Math.round(Math.abs(twd));
+      const sign = twd < 0 ? '-' : '';
+      return `≈ NT$ ${sign}${rounded.toLocaleString('zh-TW')}`;
+    }
+
+    function hasUsdtWallet() {
+      return (db.finance?.wallets || []).some(w => getWalletCurrency(w) === 'USDT');
+    }
+
+    async function fetchJsonSafe(url) {
+      const res = await fetch(url, { method: 'GET' });
+      if (!res.ok) throw new Error('fx http ' + res.status);
+      return res.json();
+    }
+
+    async function fetchUsdtTwdRateFromNetwork() {
+      const sources = [
+        async () => {
+          const data = await fetchJsonSafe('https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/usdt.json');
+          const rate = Number(data?.usdt?.twd);
+          if (!(rate > 0) || !Number.isFinite(rate)) throw new Error('bad usdt twd');
+          return rate;
+        },
+        async () => {
+          const data = await fetchJsonSafe('https://latest.currency-api.pages.dev/v1/currencies/usdt.json');
+          const rate = Number(data?.usdt?.twd);
+          if (!(rate > 0) || !Number.isFinite(rate)) throw new Error('bad usdt twd fallback');
+          return rate;
+        },
+        async () => {
+          const data = await fetchJsonSafe('https://api.frankfurter.dev/v2/rate/usd/twd');
+          const rate = Number(data?.rate);
+          if (!(rate > 0) || !Number.isFinite(rate)) throw new Error('bad usd twd');
+          return rate;
+        }
+      ];
+      for (const source of sources) {
+        try {
+          return await source();
+        } catch { /* try next source */ }
+      }
+      return null;
+    }
+
+    async function ensureUsdtTwdRate() {
+      loadCachedUsdtTwdRate();
+      const fresh = usdtTwdRate > 0 && (Date.now() - usdtTwdRateAt) < FX_CACHE_MS;
+      if (fresh) return false;
+      if (usdtTwdFetchPromise) {
+        await usdtTwdFetchPromise;
+        return false;
+      }
+      const prev = usdtTwdRate;
+      usdtTwdFetchPromise = (async () => {
+        try {
+          const rate = await fetchUsdtTwdRateFromNetwork();
+          if (rate > 0 && Number.isFinite(rate)) {
+            usdtTwdRate = rate;
+            usdtTwdRateAt = Date.now();
+            try {
+              localStorage.setItem(FX_CACHE_KEY, JSON.stringify({ rate, fetchedAt: usdtTwdRateAt }));
+            } catch { /* quota */ }
+          }
+        } catch { /* keep cache / hide approx */ }
+      })();
+      try {
+        await usdtTwdFetchPromise;
+      } finally {
+        usdtTwdFetchPromise = null;
+      }
+      return usdtTwdRate > 0 && usdtTwdRate !== prev;
+    }
+
+    function walletBalanceBlock(wallet, bal, amountClass) {
+      const code = getWalletCurrency(wallet);
+      const main = formatMoney(bal, code);
+      const approx = code === 'USDT' ? formatUsdtTwdApprox(bal) : '';
+      if (!approx) {
+        return `<p class="${amountClass} shrink-0">${main}</p>`;
+      }
+      return `<div class="text-right shrink-0">
+            <p class="${amountClass}">${main}</p>
+            <p class="text-[10px] text-ios-gray mt-0.5">${approx}</p>
+          </div>`;
+    }
+
     function ensureFinanceSchema() {
       if (!db.finance) db.finance = {};
       if (!Array.isArray(db.finance.wallets)) db.finance.wallets = [];
       if (!Array.isArray(db.finance.records)) db.finance.records = [];
+      if (!Array.isArray(db.finance.deletedRecordIds)) db.finance.deletedRecordIds = [];
       if (!Array.isArray(db.finance.subscriptions)) db.finance.subscriptions = [];
       db.finance.wallets.forEach(w => {
         if (!w.currency) w.currency = DEFAULT_CURRENCY;
@@ -1693,7 +1810,7 @@
           <div class="w-10 h-10 rounded-full ${col.bg} flex items-center justify-center text-lg shrink-0">${icon}</div>
           <div class="flex-1 min-w-0">
             <p class="font-semibold text-sm truncate">${w.name}${w.archived ? ' · 已封存' : ''}</p>
-            <p class="text-xs text-ios-gray">${WALLET_TYPE_LABELS[w.type] || '其他'} · ${getWalletCurrency(w)} · 餘額 ${formatMoney(bal, getWalletCurrency(w))}</p>
+            <p class="text-xs text-ios-gray">${WALLET_TYPE_LABELS[w.type] || '其他'} · ${getWalletCurrency(w)} · 餘額 ${formatMoney(bal, getWalletCurrency(w))}${getWalletCurrency(w) === 'USDT' && formatUsdtTwdApprox(bal) ? ' · ' + formatUsdtTwdApprox(bal) : ''}</p>
           </div>
           <button data-edit-wallet="${w.id}" class="w-8 h-8 flex items-center justify-center rounded-full text-ios-blue active:scale-95 transition-transform" aria-label="編輯">
             <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z"/></svg>
@@ -1731,7 +1848,7 @@
             <p class="font-semibold text-sm truncate">${w.name}</p>
             <p class="text-[10px] text-ios-gray">${WALLET_TYPE_LABELS[w.type] || '其他'} · ${getWalletCurrency(w)}${w.includeInTotal === false ? ' · 不計入總資產' : ''}</p>
           </div>
-          <p class="font-bold text-sm ${bal < 0 ? 'text-ios-red' : 'text-ios-blue'} shrink-0">${formatMoney(bal, getWalletCurrency(w))}</p>
+          ${walletBalanceBlock(w, bal, `font-bold text-sm ${bal < 0 ? 'text-ios-red' : 'text-ios-blue'}`)}
         </div>`;
       }).join('');
     }
@@ -2399,9 +2516,13 @@
 
     // ─── GitHub API ───
 
+    function encodeGitHubContentsPath(path) {
+      return String(path || '').split('/').filter(Boolean).map(encodeURIComponent).join('/');
+    }
+
     async function githubFetch(path, options) {
       const s = getSettings();
-      const url = `https://api.github.com/repos/${s.username}/${s.repo}/contents/${path}`;
+      const url = `https://api.github.com/repos/${s.username}/${s.repo}/contents/${encodeGitHubContentsPath(path)}`;
       const headers = {
         'Accept': 'application/vnd.github+json',
         'Authorization': `Bearer ${s.token}`,
@@ -2533,6 +2654,231 @@
       return err.message || `GitHub API 錯誤 (${status})`;
     }
 
+    function parseInboxAmount(value) {
+      if (typeof value === 'number') {
+        if (!Number.isFinite(value) || value === 0) return null;
+        return Math.abs(value);
+      }
+      if (typeof value !== 'string') return null;
+      const cleaned = value.replace(/,/g, '').replace(/[^\d.+-]/g, '');
+      if (!cleaned || cleaned === '.' || cleaned === '-' || cleaned === '+') return null;
+      const n = parseFloat(cleaned);
+      if (!Number.isFinite(n) || n === 0) return null;
+      return Math.abs(n);
+    }
+
+    function parseInboxDate(value) {
+      if (value == null || value === '') return todayStr();
+      const s = String(value).trim();
+      const iso = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+      if (iso) return `${iso[1]}-${iso[2]}-${iso[3]}`;
+      const alt = s.match(/^(\d{4})[/.](\d{1,2})[/.](\d{1,2})/);
+      if (alt) return `${alt[1]}-${pad2(alt[2])}-${pad2(alt[3])}`;
+      return todayStr();
+    }
+
+    function parseInboxType(value) {
+      const raw = String(value || 'expense').trim().toLowerCase();
+      if (raw === 'income' || raw === '收入' || raw === 'in') return 'income';
+      return 'expense';
+    }
+
+    function parseInboxCategory(value) {
+      const raw = String(value || '').trim();
+      return CATEGORIES.includes(raw) ? raw : '其他';
+    }
+
+    function inboxFileStem(filename) {
+      return String(filename || '').replace(/\.json$/i, '') || 'record';
+    }
+
+    function deriveInboxRecordId(filename, index, total, explicitId) {
+      if (explicitId != null && String(explicitId).trim()) return String(explicitId).trim();
+      const stem = inboxFileStem(filename);
+      return total > 1 ? `inbox:${stem}:${index}` : `inbox:${stem}`;
+    }
+
+    function normalizeWalletQuery(value) {
+      return String(value || '').trim().toLowerCase().replace(/\s+/g, '');
+    }
+
+    function matchWalletByName(query) {
+      const q = String(query || '').trim();
+      if (!q) return null;
+      ensureFinanceSchema();
+      const wallets = db.finance.wallets || [];
+      const active = wallets.filter(w => !w.archived);
+      const pools = active.length ? [active, wallets] : [wallets];
+      const lower = q.toLowerCase();
+      const compact = normalizeWalletQuery(q);
+      for (const pool of pools) {
+        const exact = pool.find(w => String(w.name || '').trim() === q);
+        if (exact) return exact;
+        const ci = pool.find(w => String(w.name || '').trim().toLowerCase() === lower);
+        if (ci) return ci;
+        const compactHit = pool.find(w => normalizeWalletQuery(w.name) === compact);
+        if (compactHit) return compactHit;
+        const contains = pool.filter(w => {
+          const name = String(w.name || '').trim();
+          if (!name) return false;
+          const nLower = name.toLowerCase();
+          const nCompact = normalizeWalletQuery(name);
+          return nLower.includes(lower) || lower.includes(nLower) || nCompact.includes(compact) || compact.includes(nCompact);
+        });
+        if (contains.length === 1) return contains[0];
+      }
+      return null;
+    }
+
+    function resolveInboxWalletId(item) {
+      ensureFinanceSchema();
+      const wallets = db.finance.wallets || [];
+      const candidates = [item?.walletId, item?.wallet].filter(v => v != null && String(v).trim() !== '');
+      for (const raw of candidates) {
+        const key = String(raw).trim();
+        const byId = wallets.find(w => w.id === key);
+        if (byId) return byId.id;
+        const byName = matchWalletByName(key);
+        if (byName) return byName.id;
+      }
+      return getDefaultWalletId();
+    }
+
+    function normalizeInboxRecord(item, filename, index, total) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+      const amount = parseInboxAmount(item.amount);
+      if (amount == null) return null;
+      return {
+        id: deriveInboxRecordId(filename, index, total, item.id),
+        type: parseInboxType(item.type),
+        amount,
+        category: parseInboxCategory(item.category),
+        memo: item.memo == null ? '' : String(item.memo),
+        date: parseInboxDate(item.date),
+        walletId: resolveInboxWalletId(item)
+      };
+    }
+
+    function parseInboxFileRecords(payload, filename) {
+      const items = Array.isArray(payload) ? payload : [payload];
+      const records = [];
+      items.forEach((item, index) => {
+        const rec = normalizeInboxRecord(item, filename, index, items.length);
+        if (rec) records.push(rec);
+      });
+      return { records, parsedCount: items.length };
+    }
+
+    function financeRecordKnown(id) {
+      if (!id) return false;
+      ensureFinanceSchema();
+      if ((db.finance.records || []).some(r => r.id === id)) return true;
+      return (db.finance.deletedRecordIds || []).includes(id);
+    }
+
+    async function waitForSyncIdle() {
+      let waits = 0;
+      while (isSyncing && waits < 40) {
+        await new Promise(resolve => setTimeout(resolve, 150));
+        waits += 1;
+      }
+    }
+
+    async function listInboxJsonFiles() {
+      const res = await githubFetch(INBOX_DIR, { method: 'GET' });
+      if (res.status === 404) return [];
+      if (!res.ok) return [];
+      const data = await res.json().catch(() => null);
+      if (!Array.isArray(data)) return [];
+      return data.filter(item => item && item.type === 'file' && /\.json$/i.test(item.name || ''));
+    }
+
+    async function readInboxJsonFile(file) {
+      const path = file.path || `${INBOX_DIR}/${file.name}`;
+      const res = await githubFetch(path, { method: 'GET' });
+      if (!res.ok) return null;
+      const data = await res.json().catch(() => null);
+      if (!data) return null;
+      let text = '';
+      if (data.encoding === 'base64') text = decodeBase64Utf8(data.content || '');
+      else if (typeof data.content === 'string') text = data.content;
+      else return null;
+      try {
+        return { payload: JSON.parse(text), sha: data.sha || file.sha, path, name: file.name };
+      } catch {
+        return null;
+      }
+    }
+
+    async function deleteInboxFile(path, sha) {
+      if (!path || !sha) return false;
+      const res = await githubFetch(path, {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: `Remove processed ${path}`, sha })
+      });
+      return res.ok || res.status === 404;
+    }
+
+    async function importInboxRecords() {
+      if (!isConfigured()) return 0;
+      const files = await listInboxJsonFiles();
+      if (!files.length) return 0;
+
+      const processed = [];
+      const incoming = [];
+      for (const file of files) {
+        const parsed = await readInboxJsonFile(file);
+        if (!parsed) continue;
+        const { records, parsedCount } = parseInboxFileRecords(parsed.payload, parsed.name);
+        if (!records.length && parsedCount > 0) continue;
+        processed.push({ path: parsed.path, sha: parsed.sha });
+        records.forEach(rec => incoming.push(rec));
+      }
+      if (!processed.length) return 0;
+
+      ensureFinanceSchema();
+      const fresh = [];
+      incoming.forEach(rec => {
+        if (financeRecordKnown(rec.id)) return;
+        if (fresh.some(r => r.id === rec.id)) return;
+        fresh.push(rec);
+      });
+
+      if (fresh.length) {
+        fresh.forEach(rec => db.finance.records.push(rec));
+        saveLocalCache();
+        renderAll();
+      }
+
+      await waitForSyncIdle();
+      const saved = await saveToGitHub();
+      if (!saved) return 0;
+
+      for (const file of processed) {
+        try { await deleteInboxFile(file.path, file.sha); } catch { /* retry next check */ }
+      }
+
+      if (fresh.length) showToast(`已自動匯入 ${fresh.length} 筆記帳`);
+      return fresh.length;
+    }
+
+    async function maybeImportInboxRecords(options) {
+      if (!isConfigured() || inboxImportInFlight) return 0;
+      const force = !!options?.force;
+      const now = Date.now();
+      if (!force && lastInboxCheckAt && (now - lastInboxCheckAt) < INBOX_CHECK_MIN_MS) return 0;
+      inboxImportInFlight = true;
+      lastInboxCheckAt = now;
+      try {
+        return await importInboxRecords();
+      } catch {
+        return 0;
+      } finally {
+        inboxImportInFlight = false;
+      }
+    }
+
     function mergeDB(remote, local) {
       if (!remote || typeof remote !== 'object') remote = {};
       if (!local || typeof local !== 'object') local = {};
@@ -2574,9 +2920,8 @@
         },
         finance: {
           wallets: mergeWallets(fin.wallets, localFin.wallets),
-          records: newerIsLocal && localRecords.length >= remoteRecords.length
-            ? localRecords
-            : (remoteRecords.length ? remoteRecords : localRecords),
+          records: mergeFinanceRecords(remoteRecords, localRecords, newerIsLocal, fin.deletedRecordIds, localFin.deletedRecordIds),
+          deletedRecordIds: mergeDeletedRecordIds(fin.deletedRecordIds, localFin.deletedRecordIds),
           subscriptions: remoteSubs.length && !newerIsLocal ? remoteSubs : (localSubs.length ? localSubs : remoteSubs),
           subNotifyEnabled: typeof localFin.subNotifyEnabled === 'boolean'
             ? localFin.subNotifyEnabled
@@ -2602,6 +2947,35 @@
         sleep: mergeSleepData(remote.sleep, local.sleep, newerIsLocal),
         training: mergeTrainingData(remote.training, local.training)
       };
+    }
+
+    function mergeDeletedRecordIds(remote, local) {
+      const seen = new Set();
+      const out = [];
+      [...(remote || []), ...(local || [])].forEach(id => {
+        const key = id == null ? '' : String(id);
+        if (!key || seen.has(key)) return;
+        seen.add(key);
+        out.push(key);
+      });
+      return out.slice(-2000);
+    }
+
+    function mergeFinanceRecords(remote, local, newerIsLocal, remoteDeleted, localDeleted) {
+      const deleted = new Set(mergeDeletedRecordIds(remoteDeleted, localDeleted));
+      const byId = new Map();
+      const older = newerIsLocal ? remote : local;
+      const newer = newerIsLocal ? local : remote;
+      (older || []).forEach(r => {
+        if (!r?.id || deleted.has(String(r.id))) return;
+        byId.set(r.id, { ...r });
+      });
+      (newer || []).forEach(r => {
+        if (!r?.id || deleted.has(String(r.id))) return;
+        const prev = byId.get(r.id);
+        byId.set(r.id, prev ? { ...prev, ...r } : { ...r });
+      });
+      return Array.from(byId.values());
     }
 
     function mergeGitHubMeta(remoteMeta, localMeta) {
@@ -3154,6 +3528,13 @@
       renderFinanceCalendar();
       renderSubscriptions();
       renderWalletCards();
+      if (hasUsdtWallet()) {
+        ensureUsdtTwdRate().then(updated => {
+          if (!updated) return;
+          renderWalletCards();
+          renderWalletManageList();
+        }).catch(() => {});
+      }
 
       const byCurrency = getNetWorthByCurrency();
       document.getElementById('totalNetWorth').textContent = formatMoney(byCurrency[DEFAULT_CURRENCY] || 0, DEFAULT_CURRENCY);
@@ -4237,6 +4618,7 @@
         await loadFromGitHub();
         persistGitHubToDbMeta();
         await saveToGitHub();
+        await maybeImportInboxRecords({ force: true });
       });
 
       document.querySelectorAll('[data-close]').forEach(el => {
@@ -4386,7 +4768,9 @@
         const id = delBtn.dataset.deleteFinance;
         if (!confirm('確定刪除此筆紀錄？')) return;
         await mutateAndSync(() => {
+          ensureFinanceSchema();
           db.finance.records = db.finance.records.filter(r => r.id !== id);
+          if (id && !db.finance.deletedRecordIds.includes(id)) db.finance.deletedRecordIds.push(id);
         });
         showToast('已刪除');
       });
@@ -5090,6 +5474,7 @@
       if (isConfigured()) {
         updateConfiguredStatus();
         await loadFromGitHub();
+        await maybeImportInboxRecords({ force: true });
       } else if (isStandalone()) {
         setSyncStatus('主畫面版 · 請至設定輸入 Token');
         showToast('主畫面版首次使用：若已用 Safari 設定過，請在 Safari 執行「準備主畫面版」', true);
@@ -5104,6 +5489,7 @@
       renderAll();
       checkSubscriptionReminders();
       checkForAppUpdate();
+      if (hasUsdtWallet()) ensureUsdtTwdRate().catch(() => {});
       if ('serviceWorker' in navigator) {
         navigator.serviceWorker.register('./sw.js?v=' + encodeURIComponent(APP_VERSION)).catch(() => {});
       }
@@ -5115,6 +5501,15 @@
             if (isConfigured()) saveToGitHub();
           }
           checkSubscriptionReminders();
+          maybeImportInboxRecords();
+          if (hasUsdtWallet()) {
+            ensureUsdtTwdRate().then(updated => {
+              if (updated) {
+                renderWalletCards();
+                renderWalletManageList();
+              }
+            }).catch(() => {});
+          }
         }
       });
       setInterval(checkSubscriptionReminders, 30 * 60 * 1000);

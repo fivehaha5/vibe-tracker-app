@@ -2744,6 +2744,16 @@
       return getDefaultWalletId();
     }
 
+    function inboxFilenameDate(filename) {
+      const m = String(filename || '').match(/^(\d{4})(\d{2})(\d{2})\d{9}(?:\.json)?$/i);
+      if (!m) return null;
+      const year = Number(m[1]), month = Number(m[2]), day = Number(m[3]);
+      if (year < 1000) return null;
+      const d = new Date(Date.UTC(year, month - 1, day));
+      if (d.getUTCFullYear() !== year || d.getUTCMonth() !== month - 1 || d.getUTCDate() !== day) return null;
+      return `${m[1]}-${m[2]}-${m[3]}`;
+    }
+
     function normalizeInboxRecord(item, filename, index, total) {
       if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
       const amount = parseInboxAmount(item.amount);
@@ -2754,7 +2764,9 @@
         amount,
         category: parseInboxCategory(item.category),
         memo: item.memo == null ? '' : String(item.memo),
-        date: parseInboxDate(item.date),
+        date: (item.date == null || item.date === '')
+          ? (inboxFilenameDate(filename) || todayStr())
+          : parseInboxDate(item.date),
         walletId: resolveInboxWalletId(item)
       };
     }

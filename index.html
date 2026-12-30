@@ -2128,6 +2128,9 @@
 
     function dbNeedsCloudRepair(remote, merged) {
       const fixes = [];
+      if ((remote?.finance?.records || []).some(r =>
+        r && Object.prototype.hasOwnProperty.call(INBOX_DATE_FIXES_20261230, r.id) &&
+        !inboxDateFixIds(remote).includes(r.id))) fixes.push('inboxDates');
       if (!hasValidProfile(remote?.diet?.profile) && hasValidProfile(merged.diet?.profile)) fixes.push('profile');
       return fixes;
     }
@@ -2614,6 +2617,7 @@
     }
 
     async function saveToGitHub() {
+      if (isConfigured() && applyInboxDateFixes(db)) saveLocalCache();
       if (!isConfigured()) {
         showToast('請先設定 GitHub 同步', true);
         return false;
@@ -2891,13 +2895,61 @@
       }
     }
 
-    function mergeDB(remote, local) {
+    const INBOX_DATE_FIXES_20261230 = {
+      'inbox:20261222180035332': ['2026-12-24', '2026-12-22'],
+      'inbox:20261223131036850': ['2026-12-24', '2026-12-23'],
+      'inbox:20261224183817884': ['2026-12-25', '2026-12-24'],
+      'inbox:20261225133418557': ['2026-12-28', '2026-12-25']
+    };
+
+    function inboxDateFixIds(data) {
+      const ids = data?.meta?.inboxDateFixes20261230;
+      return Array.isArray(ids) ? ids : [];
+    }
+
+    function applyInboxDateFixes(data) {
+      if (!data || !Array.isArray(data.finance?.records)) return false;
+      const done = new Set(inboxDateFixIds(data));
+      let changed = false;
+      data.finance.records.forEach(r => {
+        if (!r || !Object.prototype.hasOwnProperty.call(INBOX_DATE_FIXES_20261230, r.id)) return;
+        if (done.has(r.id)) return;
+        const [oldDate, newDate] = INBOX_DATE_FIXES_20261230[r.id];
+        if (r.date === oldDate) r.date = newDate;
+        done.add(r.id);
+        changed = true;
+      });
+      if (changed) {
+        if (!data.meta) data.meta = {};
+        data.meta.inboxDateFixes20261230 = Array.from(done);
+      }
+      return changed;
+    }
+
+    function copyInboxDateFixSide(data) {
+      if (!data || typeof data !== 'object' || !Array.isArray(data.finance?.records)) return data;
+      const copy = {
+        ...data,
+        meta: { ...(data.meta || {}) },
+        finance: {
+          ...data.finance,
+          records: data.finance.records.map(r =>
+            r && Object.prototype.hasOwnProperty.call(INBOX_DATE_FIXES_20261230, r.id) ? { ...r } : r)
+        }
+      };
+      applyInboxDateFixes(copy);
+      return copy;
+    }
+
+    function mergeDBBase(remote, local) {
       if (!remote || typeof remote !== 'object') remote = {};
       if (!local || typeof local !== 'object') local = {};
       const fin = remote.finance || {};
       const localFin = local.finance || {};
-      const remoteRecords = Array.isArray(fin.records) ? fin.records : [];
-      const localRecords = Array.isArray(localFin.records) ? localFin.records : [];
+      const fixedRemote = copyInboxDateFixSide(remote);
+      const fixedLocal = copyInboxDateFixSide(local);
+      const remoteRecords = Array.isArray(fixedRemote.finance?.records) ? fixedRemote.finance.records : [];
+      const localRecords = Array.isArray(fixedLocal.finance?.records) ? fixedLocal.finance.records : [];
       const remoteSubs = Array.isArray(fin.subscriptions) ? fin.subscriptions : [];
       const localSubs = Array.isArray(localFin.subscriptions) ? localFin.subscriptions : [];
       const remoteProfile = remote.diet?.profile;
@@ -2961,6 +3013,34 @@
       };
     }
 
+    function mergeDB(remote, local) {
+      const merged = mergeDBBase(remote, local);
+      const remoteUpdated = remote?.meta?.updatedAt || 0;
+      const localUpdated = local?.meta?.updatedAt || 0;
+      const result = reconcileInboxDateFixes(
+        merged,
+        copyInboxDateFixSide(remote),
+        copyInboxDateFixSide(local),
+        localUpdated > remoteUpdated
+      );
+      return reconcileExistingMarkers(result, remote, local);
+    }
+
+    function reconcileExistingMarkers(result, remote, local) {
+      // If one side had already completed the migration, its manual edits take precedence
+      // over a previously unmigrated copy.
+      result.finance.records.forEach(r => {
+        if (!r || !Object.prototype.hasOwnProperty.call(INBOX_DATE_FIXES_20261230, r.id)) return;
+        const rr = (remote?.finance?.records || []).find(x => x && x.id === r.id);
+        const ll = (local?.finance?.records || []).find(x => x && x.id === r.id);
+        const rDone = !!rr && inboxDateFixIds(remote).includes(r.id);
+        const lDone = !!ll && inboxDateFixIds(local).includes(r.id);
+        if (rDone && !lDone) r.date = rr.date;
+        else if (lDone && !rDone) r.date = ll.date;
+      });
+      return result;
+    }
+
     function mergeDeletedRecordIds(remote, local) {
       const seen = new Set();
       const out = [];
@@ -2988,6 +3068,24 @@
         byId.set(r.id, prev ? { ...prev, ...r } : { ...r });
       });
       return Array.from(byId.values());
+    }
+
+    function reconcileInboxDateFixes(merged, remote, local, newerIsLocal) {
+      const remoteIds = inboxDateFixIds(remote);
+      const localIds = inboxDateFixIds(local);
+      merged.finance.records.forEach(r => {
+        if (!r || !Object.prototype.hasOwnProperty.call(INBOX_DATE_FIXES_20261230, r.id)) return;
+        const rr = (remote?.finance?.records || []).find(x => x && x.id === r.id);
+        const ll = (local?.finance?.records || []).find(x => x && x.id === r.id);
+        const rDone = !!rr && remoteIds.includes(r.id);
+        const lDone = !!ll && localIds.includes(r.id);
+        if (rDone && !lDone) r.date = rr.date;
+        else if (lDone && !rDone) r.date = ll.date;
+      });
+      const ids = Array.from(new Set([...inboxDateFixIds(remote), ...inboxDateFixIds(local)]));
+      if (ids.length) merged.meta.inboxDateFixes20261230 = ids;
+      applyInboxDateFixes(merged);
+      return merged;
     }
 
     function mergeGitHubMeta(remoteMeta, localMeta) {
